@@ -3467,7 +3467,7 @@ function heroTidyArtist(value){
 }
 function heroCaptionHtml(photo){return `<a class="hero-photo-credit" href="${photo.page}" target="_blank" rel="noopener noreferrer" title="Wikimedia Commons에서 원본 보기"><strong>${esc(photo.name)}</strong><span>사진: ${esc(heroTidyArtist(photo.artist))} · ${esc(photo.license)} · Wikimedia Commons</span></a>`;}
 function setHeroCaption(panel,photo){const old=panel.querySelector('.hero-photo-credit');const tmp=document.createElement('div');tmp.innerHTML=heroCaptionHtml(photo);const el=tmp.firstElementChild;if(old)old.replaceWith(el);else panel.append(el);}
-var heroSlideOrder=null,heroSlideIndex=0,heroSlideTimer=null,heroSlideFailed=new Set(),heroModeSyncing=false;
+var heroSlideOrder=null,heroSlideIndex=0,heroSlideTimer=null,heroSlideFailed=new Set(),heroModeSyncing=false,heroSlidePending=false,heroSlideGeneration=0;
 var heroPoolPhotos=null,heroPoolDay=null,heroCollectPromise=null;
 function heroImageUrl(){return appearance.hero?.key?(API_ORIGIN||'')+'/api/appearance?image=hero&v='+encodeURIComponent(appearance.hero.version):'https://fc-record-room-oct26.nabong86.chatgpt.site/ceramic-ball.png';}
 function heroCustomMode(){try{return localStorage.getItem('jejuicon-hero-mode')==='custom'&&!!appearance.hero?.key;}catch{return false;}}
@@ -3504,7 +3504,12 @@ function heroStoredPhotos(day){
     if(!raw)return null;
     const data=JSON.parse(raw);
     const photos=Array.isArray(data?.photos)?data.photos.filter(heroValidPhoto).map(p=>({...p,artist:heroTidyArtist(p.artist)})):[];
-    return photos.length>=3?photos.slice(0,10):null;
+    /* A stored set with a single subject (collected on a day when the
+       Commons search API was busy for the other topics) looks like a
+       frozen slideshow because the caption never changes. Treat it as
+       absent so today recollects instead of reusing it all day. */
+    if(photos.length<3||new Set(photos.map(p=>p.name)).size<2){localStorage.removeItem(heroStorageKey(day));return null;}
+    return photos.slice(0,10);
   }catch{return null;}
 }
 /* Active pool: today's collected photos when available, otherwise the
@@ -3523,7 +3528,19 @@ function heroActivePhotos(){
 function heroSlidePool(){
   const photos=heroActivePhotos();
   if(!heroSlideOrder||heroSlideOrder.length!==photos.length){
-    heroSlideOrder=heroShuffle(photos.map((_,i)=>i),heroSeededRandom(heroPoolDay+':order:'+(photos[0]?.thumb||'')));
+    const shuffled=heroShuffle(photos.map((_,i)=>i),heroSeededRandom(heroPoolDay+':order:'+(photos[0]?.thumb||'')));
+    /* Spread subjects round-robin so the same name does not repeat in
+       a streak and look like a frozen slide. */
+    const groups=new Map();
+    for(const id of shuffled){
+      const name=photos[id].name;
+      if(!groups.has(name))groups.set(name,[]);
+      groups.get(name).push(id);
+    }
+    heroSlideOrder=[];
+    for(let round=0;heroSlideOrder.length<shuffled.length;round++){
+      for(const list of groups.values())if(list[round]!=null)heroSlideOrder.push(list[round]);
+    }
     heroSlideIndex=0;
   }
   return heroSlideOrder.filter(id=>!heroSlideFailed.has(id));
@@ -3553,7 +3570,7 @@ function heroCommonsPhoto(page,topic){
   if(!/^https:\/\//.test(thumb))return null;
   return {name:topic.name,thumb,page:ii.descriptionurl||('https://commons.wikimedia.org/wiki/'+encodeURIComponent(title.replace(/ /g,'_'))),license,artist:heroCleanArtist(md.Artist?.value),pos:h>w?'center 18%':'center 30%'};
 }
-async function heroFetchTopic(topic){
+async function heroFetchTopic(topic,attempt=0){
   const params=new URLSearchParams({action:'query',generator:'search',gsrsearch:topic.q+' filetype:bitmap',gsrnamespace:'6',gsrlimit:'30',prop:'imageinfo',iiprop:'url|size|extmetadata',iiurlwidth:'1280',format:'json',origin:'*'});
   const ctrl=typeof AbortController!=='undefined'?new AbortController():null;
   const timer=ctrl?setTimeout(()=>ctrl.abort(),9000):null;
@@ -3561,6 +3578,15 @@ async function heroFetchTopic(topic){
     const res=await fetch('https://commons.wikimedia.org/w/api.php?'+params.toString(),ctrl?{signal:ctrl.signal}:undefined);
     if(!res.ok)throw Error('Commons API '+res.status);
     const data=await res.json();
+    /* Commons search overload is reported as HTTP 200 with an error
+       body (cirrussearch-too-busy-error) and no query.pages. That is a
+       failure, not an empty result: treating it as empty let one
+       surviving topic fill the whole day's pool. Retry once, then
+       reject so the collector tops up with the next topics. */
+    if(data?.error){
+      if(attempt<1){await new Promise(r=>setTimeout(r,900));return heroFetchTopic(topic,attempt+1);}
+      throw Error('Commons API '+(data.error.code||'error'));
+    }
     const pages=Object.values(data?.query?.pages||{}).sort((a,b)=>(a.index||99)-(b.index||99));
     return pages.map(p=>heroCommonsPhoto(p,topic)).filter(Boolean);
   }finally{if(timer)clearTimeout(timer);}
@@ -3572,29 +3598,45 @@ async function collectHeroDailyPhotos(){
   const rand=heroSeededRandom(heroTodayKey()+':topics');
   const shuffled=heroShuffle(HERO_TOPICS,rand);
   const byTopic=[];
-  /* Some topics return few usable photos; top up with the next topics
-     (at most six) until the day has a decent pool. A fully failed batch
-     means the network/API is down, so stop and keep the fallback. */
+  /* Some topics return few usable photos, and Commons search overload
+     rejects whole batches intermittently; top up with the next topics
+     (at most six) until the day has a decent pool instead of giving up
+     on the first failed batch. */
   for(let start=0;start<Math.min(6,shuffled.length);start+=3){
     const results=await Promise.allSettled(shuffled.slice(start,start+3).map(heroFetchTopic));
-    if(results.every(r=>r.status==='rejected'))break;
     byTopic.push(...results.map(r=>r.status==='fulfilled'?heroShuffle(r.value,rand):[]));
-    if(byTopic.reduce((n,list)=>n+list.length,0)>=6)break;
+    /* Stop early only with a real mix: enough photos AND at least
+       three contributing topics. One surviving topic with many photos
+       must not end collection, or the day becomes a single-subject
+       slideshow whose caption never changes. */
+    if(byTopic.reduce((n,list)=>n+list.length,0)>=6&&byTopic.filter(list=>list.length).length>=3)break;
   }
-  const picked=[],seen=new Set();
-  for(let round=0;picked.length<10;round++){
-    let added=false;
+  const picked=[],seen=new Set(),perName=new Map();
+  const maxRound=Math.max(0,...byTopic.map(list=>list.length));
+  for(let round=0;round<maxRound&&picked.length<10;round++){
     for(const list of byTopic){
       const photo=list[round];
-      if(photo&&!seen.has(photo.thumb)){seen.add(photo.thumb);picked.push(photo);added=true;if(picked.length>=10)break;}
+      if(photo&&!seen.has(photo.thumb)&&(perName.get(photo.name)||0)<4){
+        seen.add(photo.thumb);perName.set(photo.name,(perName.get(photo.name)||0)+1);
+        picked.push(photo);if(picked.length>=10)break;
+      }
     }
-    if(!added)break;
+  }
+  /* If the API still left a thin or single-subject pool, top it up
+     from the verified fallback pool so the slideshow always rotates
+     through different subjects. */
+  if(new Set(picked.map(p=>p.name)).size<3){
+    for(const photo of heroShuffle(HERO_PHOTOS,rand)){
+      if(picked.length>=10)break;
+      if(!seen.has(photo.thumb)){seen.add(photo.thumb);picked.push(photo);}
+    }
   }
   return picked;
 }
 function applyHeroPoolToPanel(){
   const panel=document.querySelector('.hero-photo-panel[data-hero-mode="random"]');
   if(!panel)return;
+  heroSlideGeneration++;heroSlidePending=false;
   const photos=heroActivePhotos(),pool=heroSlidePool();
   if(!pool.length)return;
   heroSlideIndex=0;
@@ -3648,21 +3690,39 @@ function initHeroSlideshow(){
 function advanceHeroSlide(){
   const panel=document.querySelector('.hero-photo-panel[data-hero-mode="random"]');
   if(!panel||!document.body.classList.contains('view-home')){stopHeroSlideshow();return;}
-  if(document.hidden)return;
+  if(document.hidden||heroSlidePending)return;
   ensureHeroDailyPhotos();
   const photos=heroActivePhotos();
   const pool=heroSlidePool();
-  if(pool.length<2){stopHeroSlideshow();return;}
+  /* A one-photo pool (or all-but-one failed) must not kill the timer:
+     daily collection may still deliver a fuller pool, and the next
+     tick picks it up. */
+  if(pool.length<2)return;
   heroSlideIndex=(heroSlideIndex+1)%pool.length;
-  const photo=photos[pool[heroSlideIndex]],url=photo.thumb;
+  const slideId=pool[heroSlideIndex],photo=photos[slideId],url=photo.thumb;
   const imgs=[...panel.querySelectorAll('[data-hero-slide]')];
   const active=imgs.find(img=>img.classList.contains('is-active'))||imgs[0];
   const inactive=imgs.find(img=>img!==active);
   if(!active||!inactive)return;
-  const swap=()=>{inactive.src=url;inactive.style.objectPosition=photo.pos||'center 30%';inactive.alt=photo.name+' 사진';inactive.classList.add('is-active');active.classList.remove('is-active');setHeroCaption(panel,photo);};
+  heroSlidePending=true;
+  let settled=false;
+  const generation=heroSlideGeneration;
+  const finish=fn=>{if(settled)return;settled=true;clearTimeout(deadline);if(generation!==heroSlideGeneration)return;heroSlidePending=false;fn();};
+  /* A preload that neither loads nor errors (hung connection) used to
+     freeze the slideshow on the current photo forever. Time it out,
+     mark the photo failed, and move on to the next one. */
+  const deadline=setTimeout(()=>finish(()=>{
+    heroSlideFailed.add(slideId);
+    if(panel.isConnected&&heroSlidePool().length>1)advanceHeroSlide();
+  }),4000);
+  const swap=()=>finish(()=>{
+    if(!panel.isConnected)return;
+    inactive.src=url;inactive.style.objectPosition=photo.pos||'center 30%';inactive.alt=photo.name+' 사진';
+    inactive.classList.add('is-active');active.classList.remove('is-active');setHeroCaption(panel,photo);
+  });
   const preload=new Image();
   preload.onload=swap;
-  preload.onerror=()=>{heroSlideFailed.add(pool[heroSlideIndex]);if(heroSlidePool().length)advanceHeroSlide();else heroSlideFallback(panel);};
+  preload.onerror=()=>finish(()=>{heroSlideFailed.add(slideId);if(panel.isConnected&&heroSlidePool().length)advanceHeroSlide();else if(panel.isConnected)heroSlideFallback(panel);});
   preload.src=url;
 }
 function heroSlideFallback(panel){
