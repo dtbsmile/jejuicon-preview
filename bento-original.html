@@ -3173,8 +3173,12 @@ body.bento-v23 .top-actions{margin-left:auto}
 .bo-champion-media .hero-photo-credit span{display:inline!important;font-size:.68rem!important;margin-left:.35rem}
 body.neo-dark.bento-v23.view-light .sidebar .brand-text,
 body.neo-dark.bento-v23:not(.view-light) .sidebar .brand-text{color:#c8f169!important}
-.bo-champion-media img.hero-slide{position:absolute!important;inset:0;opacity:0;transition:opacity .8s ease}
-.bo-champion-media img.hero-slide.is-active{opacity:1}
+/* Must beat linear.css `body.neo-dark .neo-home-visual.has-photo img`
+   (opacity:.85, grayscale) and its tone-style copy injected later:
+   without this both slides stay visible and the top one disagrees
+   with the caption. */
+body.neo-dark.bento-v23 .bo-champion-media img.hero-slide{position:absolute!important;inset:0;opacity:0!important;filter:none!important;transition:opacity .8s ease}
+body.neo-dark.bento-v23 .bo-champion-media img.hero-slide.is-active{opacity:1!important}
 .bo-champion-media .hero-photo-credit{bottom:auto!important;top:.8rem!important}
 .bo-champion-media .hero-photo-credit{background:rgba(23,32,26,.55)!important}
 .bo-node strong{font-size:.95rem}
